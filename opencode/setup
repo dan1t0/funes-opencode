@@ -1,0 +1,251 @@
+#!/bin/sh
+# funes's OpenCode integration: register `funes mcp` in OpenCode's config as its MCP server,
+# install the plugin that keeps the memory current, and convert the sessions OpenCode has already
+# written.
+#
+# OpenCode has an MCP client, so the read tools come from the config entry; the plugin only runs
+# the automation on `session.idle`. Both live beside this script in the bundle, and the paths a
+# running plugin cannot see are written beside it as records.
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# The turns the converter writes name the model of each reply and whether each call failed, which
+# funes reads from this version on. An older one refuses every turns file.
+MIN_FUNES=1.15.0
+
+usage() {
+    echo "usage: setup add [MEMORY] | setup remove" >&2
+    exit 2
+}
+
+# The directory funes drains for this agent. funes hands us its home and our id.
+spool_dir() {
+    printf '%s/spool/%s\n' "${FUNES_HOME:-$HOME/.funes}" "${FUNES_AGENT_ID:-opencode}"
+}
+
+# Where the seq state is stashed across a full uninstall: funes's discard deletes the installation
+# directory, `seq/` included, so the numbers the memory's turns already took are kept here and the
+# next add puts them back.
+seq_stash() {
+    printf '%s/seq-stash/%s\n' "${FUNES_HOME:-$HOME/.funes}" "${FUNES_AGENT_ID:-opencode}"
+}
+
+# OpenCode's data directory: its database lives at <data>/opencode/opencode.db.
+data_dir() {
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+        printf '%s\n' "$XDG_DATA_HOME"
+    else
+        printf '%s/.local/share\n' "$HOME"
+    fi
+}
+
+# OpenCode's config directory: the file edited is <config>/opencode/opencode.json.
+config_dir() {
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        printf '%s\n' "$XDG_CONFIG_HOME/opencode"
+    else
+        printf '%s/.config/opencode\n' "$HOME"
+    fi
+}
+
+# The first JS runtime on PATH: the converter and the config edit need SQLite, which Bun and Node
+# (22.13+) both carry unflagged. deno runs a script with `run --allow-all`.
+js_runtime() {
+    for js in bun node deno; do
+        if command -v "$js" >/dev/null 2>&1; then
+            printf '%s\n' "$js"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# `run_js SCRIPT ARGS…` on the runtime: deno runs a script with `run --allow-all`.
+run_js() {
+    js=$(js_runtime) || { echo "no JS runtime on PATH (bun, node or deno) — OpenCode cannot run without one" >&2; return 1; }
+    script=$1
+    shift
+    case $js in
+    deno) "$js" run --allow-all "$script" "$@" ;;
+    *) "$js" "$script" "$@" ;;
+    esac
+}
+
+# The version funes reports, or empty when there is no funes or it reports no version. One off PATH
+# is looked for where its installer puts it.
+funes_version() {
+    funes=${FUNES_BIN:-funes}
+    command -v "$funes" >/dev/null 2>&1 || funes="$HOME/.local/bin/funes"
+    "$funes" --version 2>/dev/null | awk 'match($0, /[0-9]+(\.[0-9]+)+/) { print substr($0, RSTART, RLENGTH); exit }'
+}
+
+# True when version $1 is older than version $2.
+older() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) {
+            if ((x[i] + 0) < (y[i] + 0)) exit 0
+            if ((x[i] + 0) > (y[i] + 0)) exit 1
+        }
+        exit 1
+    }'
+}
+
+# Refuse before touching anything rather than convert sessions into turns funes would refuse. A
+# funes that reports no version is let through.
+require_funes() {
+    found=$(funes_version)
+    if [ -n "$found" ] && older "$found" "$MIN_FUNES"; then
+        echo "funes $found is too old for this integration: its turns need funes $MIN_FUNES or newer." >&2
+        echo "Run \`funes update\`, then \`funes add opencode\` again." >&2
+        exit 1
+    fi
+}
+
+# The funes command to record in OpenCode's config: the pin funes handed us, else one on PATH.
+funes_command() {
+    if [ -n "${FUNES_BIN:-}" ] && command -v "$FUNES_BIN" >/dev/null 2>&1; then
+        command -v "$FUNES_BIN"
+    elif command -v funes >/dev/null 2>&1; then
+        command -v funes
+    else
+        printf '%s\n' "$HOME/.local/bin/funes"
+    fi
+}
+
+# Compare against the copy we installed, even when an upgrade changed the bundle's source.
+# The original 0.1.0 installer left only the spool record. Accept that release's exact bytes
+# on upgrade, never just a matching plugin id.
+owns_plugin() {
+    if [ -f "$HERE/installed-plugin" ]; then
+        cmp -s "$plugin" "$HERE/installed-plugin"
+    else
+        [ -f "$HERE/spool" ] && [ "$(cksum <"$plugin")" = "3832257970 4548" ]
+    fi
+}
+
+add() {
+    require_funes
+
+    db=$(data_dir)/opencode/opencode.db
+    configdir=$(config_dir)
+    plugin="$configdir/plugins/funes.ts"
+    config="$configdir/opencode.json"
+
+    foreign=false
+    if [ -f "$plugin" ] && ! owns_plugin; then
+        if [ -e "$plugin.pre-funes" ]; then
+            echo "cannot replace $plugin: a previous backup already exists at $plugin.pre-funes" >&2
+            exit 1
+        fi
+        foreign=true
+    fi
+
+    # Stage the seed before editing OpenCode or changing a running worker's records. The
+    # spool record's mtime is the first sweep's lower bound, so take it before the conversion.
+    spool=$(spool_dir)
+    mkdir -p "${FUNES_HOME:-$HOME/.funes}"
+    stage=$(mktemp -d "${FUNES_HOME:-$HOME/.funes}/.opencode-seed-XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    printf '%s\n' "$spool" >"$stage/spool"
+    stash=$(seq_stash)
+    if [ ! -f "$HERE/seq/seq.sqlite" ] && [ -f "$stash/seq.sqlite" ]; then
+        mkdir -p "$HERE/seq"
+        cp "$stash/seq.sqlite" "$HERE/seq/"
+    fi
+    if [ -f "$db" ]; then
+        run_js "$HERE/convert.mjs" "$db" "$stage" --state "$HERE/seq" >/dev/null
+    fi
+
+    # Use the same absolute binary for the worker and the MCP server, including on GUI launches.
+    binary=$(funes_command)
+    case "$binary" in /*) ;; *) binary="$PWD/$binary" ;; esac
+    mem=${1:-}
+    set -- add "$config" "$binary"
+    [ -n "$mem" ] && set -- "$@" "--memory=$mem"
+    [ -n "${FUNES_HOME:-}" ] && set -- "$@" "--home=$FUNES_HOME"
+    run_js "$HERE/scripts/config.mjs" "$@" >/dev/null
+
+    mkdir -p "$spool" "$configdir/plugins"
+    for f in "$stage"/*.funes.jsonl; do
+        [ ! -f "$f" ] || mv -f "$f" "$spool/"
+    done
+    if [ -n "$mem" ]; then printf '%s\n' "$mem" >"$HERE/memory"; else rm -f "$HERE/memory"; fi
+    if [ -n "${FUNES_HOME:-}" ]; then printf '%s\n' "$FUNES_HOME" >"$HERE/home"; else rm -f "$HERE/home"; fi
+    printf '%s\n' "$binary" >"$HERE/binary"
+    printf '%s\n' "$db" >"$HERE/storage"
+    mv -f "$stage/spool" "$HERE/spool"
+
+    if [ "$foreign" = true ]; then
+        mv "$plugin" "$plugin.pre-funes"
+        echo "note: an existing $plugin was not funes's — kept aside at $plugin.pre-funes" >&2
+    fi
+    cp "$HERE/plugin/funes.ts" "$plugin"
+    cp "$HERE/plugin/funes.ts" "$HERE/installed-plugin"
+    rm -rf "$stash"
+
+    echo "installed funes into OpenCode — recall over MCP, per-turn indexing, and the plugin at" \
+        "$plugin (restart OpenCode if it's running)."
+}
+
+remove() {
+    # The spool holds converted copies of OpenCode's own sessions, so dropping it loses nothing a
+    # re-add cannot rebuild — and leaving it would have funes keep indexing an agent it no longer
+    # serves.
+    # The seq state is stashed before it goes: funes's discard deletes this directory, and the
+    # numbers the memory's turns took must outlive a full uninstall.
+    if [ -f "$HERE/seq/seq.sqlite" ]; then
+        stash=$(seq_stash)
+        # A consistent snapshot: a detached worker may be writing, and copying the database and
+        # its journals file by file is not one instant. VACUUM INTO writes the committed state,
+        # whole. No runtime to ask, or a snapshot that will not come: the numbers do not ride
+        # along — the next add renumbers — and the removal says so.
+        rm -rf "$stash"
+        mkdir -p "$stash"
+        if ! run_js "$HERE/scripts/seq-snapshot.mjs" "$HERE/seq/seq.sqlite" "$stash/seq.sqlite" >/dev/null 2>&1; then
+            rm -rf "$stash"
+            echo "note: the seq state could not be snapshotted — a reinstall renumbers the sessions it served" >&2
+        fi
+    fi
+    rm -rf "$(spool_dir)"
+    configdir=$(config_dir)
+    plugin="$configdir/plugins/funes.ts"
+    # A changed plugin and its backup are the user's to reconcile.
+    if [ -f "$plugin" ] && owns_plugin; then
+        if [ -f "$plugin.pre-funes" ]; then
+            mv -f "$plugin.pre-funes" "$plugin"
+        else
+            rm -f "$plugin"
+        fi
+    fi
+    rm -f "$HERE/memory" "$HERE/spool" "$HERE/storage" "$HERE/home" "$HERE/seed-pending" \
+        "$HERE/binary" "$HERE/installed-plugin" "$HERE/scripts/swept" "$HERE/scripts/pushed"
+
+    config="$configdir/opencode.json"
+    dropped="the plugin and the extracted files"
+    if [ -f "$config" ]; then
+        if js_runtime >/dev/null 2>&1; then
+            if ! out=$(run_js "$HERE/scripts/config.mjs" remove "$config" 2>&1); then
+                dropped="the plugin and the extracted files, and the MCP entry in $config could not be edited ($out) — remove its funes entry by hand"
+            fi
+        else
+            dropped="the plugin and the extracted files, and the MCP entry in $config could not be edited — no JS runtime on PATH — remove its funes entry by hand"
+        fi
+    fi
+    echo "removed funes from OpenCode — $dropped."
+}
+
+case "${1:-}" in
+add)
+    shift
+    [ $# -le 1 ] || usage
+    add "${1:-}"
+    ;;
+remove)
+    shift
+    [ $# -eq 0 ] || usage
+    remove
+    ;;
+*) usage ;;
+esac

@@ -1,0 +1,11 @@
+.DS_Store
+/opencode/binary
+/opencode/home
+/opencode/installed-plugin
+/opencode/memory
+/opencode/spool
+/opencode/storage
+/opencode/seq/
+/opencode/scripts/funes-sync.log
+/opencode/scripts/pushed
+/opencode/scripts/swept
